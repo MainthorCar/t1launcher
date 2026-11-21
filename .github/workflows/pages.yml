@@ -4,13 +4,16 @@ name: Deploy T1 Puente Web
 on:
   push:
     branches: [main]
+  # Al PUBLICAR una versión nueva (Release), se actualiza la web AL INSTANTE.
+  # El código siempre se trae de la rama main (ver "ref: main" abajo), así GitHub Pages
+  # lo acepta aunque el disparador sea la etiqueta de versión (refs/tags/T1Nxxx).
+  release:
+    types: [published]
   workflow_dispatch:
   schedule:
-    # Cada hora, desde main, re-copia el último APK (T1N más alto marcado como "Latest").
-    # Se hace por aquí y NO por el evento "release:published" porque ese deploy sale de la
-    # etiqueta de versión (refs/tags/T1Nxxx) y GitHub Pages solo publica desde la rama main,
-    # por lo que esos despliegues siempre fallaban en rojo.
-    - cron: "0 * * * *"
+    # Red de seguridad: una vez al día re-sincroniza el último APK (por si cambió Aurora
+    # o se saltó algún evento). Ya NO corre cada hora, que era lo que llenaba de cruces rojas.
+    - cron: "17 9 * * *"
 
 permissions:
   contents: read
@@ -28,8 +31,10 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - name: Traer el código
+      - name: Traer el código (siempre desde main)
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Copiar el último T1Launcher (Release)
         env:
