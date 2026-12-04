@@ -5492,6 +5492,123 @@
     } catch (e) {
     }
   }
+  // ===== T1kommu: BAJAR GRABACIONES (agregado 04-12-2026) =====
+  // Lee las grabaciones de T1kommu en el auto y las guarda en la PC (carpeta
+  // elegida una vez) o, si el navegador no deja elegir carpeta (Chrome de
+  // Android), en Descargas. Baja solo las que faltan. A las que bajaron
+  // COMPLETAS les deja al lado "<archivo>.exportada" para que T1kommu las
+  // marque con ✔. La que se esta grabando se copia pero NO se marca.
+  var KOMMU_DIR = "/sdcard/Android/data/com.t1kommu/files/grabaciones";
+  function idbCarpeta(modo, valor) {
+    return new Promise((res, rej) => {
+      const r = indexedDB.open("t1kommu-carpeta", 1);
+      r.onupgradeneeded = () => r.result.createObjectStore("h");
+      r.onerror = () => rej(r.error);
+      r.onsuccess = () => {
+        const tx = r.result.transaction("h", modo === "get" ? "readonly" : "readwrite");
+        const st = tx.objectStore("h");
+        const q = modo === "get" ? st.get("dir") : st.put(valor, "dir");
+        q.onsuccess = () => res(q.result);
+        q.onerror = () => rej(q.error);
+      };
+    });
+  }
+  async function carpetaKommu() {
+    if (!window.showDirectoryPicker) return null;
+    let h = null;
+    try { h = await idbCarpeta("get"); } catch (e) { h = null; }
+    if (h) {
+      try {
+        let p = await h.queryPermission({ mode: "readwrite" });
+        if (p !== "granted") p = await h.requestPermission({ mode: "readwrite" });
+        if (p === "granted") return h;
+      } catch (e) {}
+    }
+    log(stamp() + "Eleg\xED la carpeta donde guardar las grabaciones (por ejemplo \xABKommu csv\xBB).", "mut");
+    h = await window.showDirectoryPicker({ id: "t1kommu", mode: "readwrite" });
+    try { await idbCarpeta("put", h); } catch (e) {}
+    return h;
+  }
+  async function bajarGrabacionesKommu() {
+    if (!exigirConexion()) return;
+    let destino = null;
+    try {
+      destino = await carpetaKommu();
+    } catch (e) {
+      log(stamp() + "No se eligi\xF3 carpeta: se guardan en Descargas.", "wn");
+      destino = null;
+    }
+    try {
+      log(stamp() + "Buscando grabaciones de T1kommu en el auto…", "mut");
+      const txt = (await shell('D=' + KOMMU_DIR + '; if [ -d "$D" ]; then cd "$D" || exit 1; n=$(date +%s); for f in T1K_*.csv; do [ -e "$f" ] || continue; e=0; [ -e "$f.exportada" ] && e=1; echo "$e|$(stat -c %s "$f")|$(stat -c %Y "$f")|$n|$f"; done; else echo NODIR; fi 2>&1')).trim();
+      if (/NODIR/.test(txt)) {
+        log(stamp() + "No hay grabaciones: la carpeta de T1kommu no existe todav\xEDa (se crea al grabar con el auto en READY).", "wn");
+        return;
+      }
+      const todas = [];
+      for (const ln of txt.split(/\r?\n/)) {
+        const m = ln.trim().match(/^([01])\|(\d+)\|(\d+)\|(\d+)\|(T1K_[^|/]+\.csv)$/);
+        if (m) todas.push({ exportada: m[1] === "1", bytes: +m[2], enCurso: (+m[4]) - (+m[3]) < 90, nombre: m[5] });
+      }
+      if (!todas.length) {
+        if (txt) log(stamp() + "El auto contest\xF3: " + txt.slice(0, 300), "wn");
+        else log(stamp() + "No hay grabaciones de T1kommu en el auto.", "mut");
+        return;
+      }
+      const pend = todas.filter((g) => !g.exportada);
+      log(stamp() + "En el auto: " + todas.length + " grabaciones \xB7 faltan bajar: " + pend.length, "acc");
+      if (!pend.length) { log(stamp() + "Todo ya estaba bajado ✓", "ok"); return; }
+      const marcar = [];
+      let bajadas = 0, mb = 0;
+      const sync = await adb.sync();
+      try {
+        for (const g of pend) {
+          log(stamp() + "Bajando " + g.nombre + " (" + (g.bytes / 1048576).toFixed(1) + " MB)" + (g.enCurso ? " — se est\xE1 grabando: copia parcial" : "") + "…", "mut");
+          const partes = [];
+          let total = 0;
+          const lector = sync.read(KOMMU_DIR + "/" + g.nombre).getReader();
+          while (true) {
+            const { done, value } = await lector.read();
+            if (done) break;
+            partes.push(value);
+            total += value.length;
+          }
+          const blob = new Blob(partes, { type: "text/csv" });
+          if (destino) {
+            const fh = await destino.getFileHandle(g.nombre, { create: true });
+            const w = await fh.createWritable();
+            await w.write(blob);
+            await w.close();
+          } else {
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = g.nombre;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+            await sleep(500);
+          }
+          bajadas++;
+          mb += total / 1048576;
+          if (!g.enCurso && total >= g.bytes) marcar.push(g.nombre);
+          else if (!g.enCurso) log(stamp() + "Ojo: " + g.nombre + " lleg\xF3 incompleto (" + total + " de " + g.bytes + " bytes). No se marca.", "wn");
+          log(stamp() + "Guardado ✓ " + g.nombre, "ok");
+        }
+      } finally {
+        await sync.dispose();
+      }
+      let marcadas = 0;
+      for (const n of marcar) {
+        const r = (await shell('touch "' + KOMMU_DIR + "/" + n + '.exportada" && echo MARCADA 2>&1')).trim();
+        if (/MARCADA/.test(r)) marcadas++;
+        else log(stamp() + "No se pudo marcar " + n + " como exportada: " + r.slice(0, 200), "wn");
+      }
+      log(stamp() + "Listo: " + bajadas + " bajadas (" + mb.toFixed(1) + " MB) \xB7 " + marcadas + " marcadas ✔ en T1kommu" + (destino ? " \xB7 carpeta: " + destino.name : " \xB7 en Descargas"), "ok");
+    } catch (e) {
+      log(stamp() + "Error: " + (e && e.message ? e.message : e), "wn");
+    }
+  }
   function init() {
     try {
       const s = localStorage.getItem("t1p-theme");
@@ -5601,6 +5718,7 @@
     $("ajAAon").addEventListener("click", () => ejecutarAjuste("pm enable com.autolink.androidauto", "Android Auto de f\xE1brica prendido"));
     $("ajCPoff").addEventListener("click", () => ejecutarAjuste("pm disable-user --user 0 com.autolink.carplay", "CarPlay de f\xE1brica apagado (a probar)"));
     $("ajCPon").addEventListener("click", () => ejecutarAjuste("pm enable com.autolink.carplay", "CarPlay de f\xE1brica prendido (a probar)"));
+    $("ajKommu").addEventListener("click", bajarGrabacionesKommu);
     if (!Manager) log(stamp() + msgSinUsb(), "wn");
     else {
       log("# T1 Puente Web v1.0 \u2014 listo.", "mut");
